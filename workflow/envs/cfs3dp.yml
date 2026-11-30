@@ -9,4 +9,4 @@ dependencies:
   - shapely>=2.2.0
   - pip:
       - "trimesh[easy,recommend]"
-      - -e ../../tool-path
+      - -e ../../package
