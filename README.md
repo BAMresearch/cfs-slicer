@@ -1,2 +1,2 @@
 # cfs-slicer
-custom slicer for generating continuuous pathes including gcode from 3d stl models 
+custom slicer workflow for generating continuuous pathes including gcode from 3d stl models 
