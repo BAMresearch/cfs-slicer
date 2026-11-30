@@ -1,0 +1,46 @@
+[build-system]
+requires = ["hatchling >= 1.33.0"]
+build-backend = "hatchling.build"
+
+[project]
+authors = [
+    { name="Jakob Holzhauser", email="jakob.holzhauser@bam.de" },
+    { name="Annika Robens-Radermacher", email="annika.robens-radermacher@bam.de"}
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+]
+dependencies = [
+    "matplotlib>=3.11.2",
+    "trimesh[easy,recommend]==5.2.0",
+    "pip>=26.2.2",
+    "shapely>=2.2.0",
+    "pytest>=9.2.0"
+]
+description = "Generate connected fermat spirals from stl files."
+license = {file = "LICENSE"}
+name = "cfs3dp"
+readme = "README.md"
+requires-python = "==3.14.*"
+version = "0.0.1"
+
+[tool.black]
+line-length = 119
+
+[tool.isort]
+profile = "black"
+multi_line_output = 3
+include_trailing_comma = true
+force_grid_wrap = 0
+use_parentheses = true
+ensure_newline_before_comments = true
+line_length = 119
+
+[tool.ruff]
+line-length = 119
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cfs3dp"]

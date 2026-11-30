@@ -1,0 +1,43 @@
+import os, glob
+from pathlib import Path
+from snakemake.io import glob_wildcards
+
+if not (Path(os.getcwd()+"/README.md").is_file()):
+    raise RuntimeError("The current Directory is not the project root directory!")
+
+def get_stl(wildcards):
+    return glob.glob(wildcards.dataset + "/*.stl")[0]
+
+checkpoint Stl_Slicing:
+    input:
+        "workflow/scripts/stl_conversion.py",
+        "{dataset}",
+        "{dataset}/stl_config.json",
+        get_stl
+    output:
+        directory("{dataset}/Results/Slices")
+    log:
+        "{dataset}/Results/Logs/Stl_Slicing_log.txt"
+    conda:
+        "envs/cfs3dp.yml"
+    shell:
+        "python {input} > {log} 2>&1"
+
+def get_cfs(wildcards):
+    a = 0
+    #TODO
+
+rule Gcode_Conversion:
+    input:
+        "workflow/scripts/gcode_conversion.py",
+        "{dataset}",
+        "{dataset}/gcode_config.json",
+        get_cfs
+    output:
+        "{dataset}/Results/GCode/path.gcode"
+    log:
+        "{dataset}/Results/Logs/GCode_Conversion_log.txt"
+    conda:
+        "envs/fullcontrol.yml"
+    shell:
+        "python {input} > {log} 2>&1"

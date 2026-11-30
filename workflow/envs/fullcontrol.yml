@@ -1,0 +1,9 @@
+name: fullcontrol
+channels:
+  - conda-forge
+dependencies:
+  - numpy>=2.5.2
+  - pip>=25.0.1
+  - python>=3.13
+  - pip:
+      - fullcontrol
