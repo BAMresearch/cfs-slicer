@@ -14,8 +14,8 @@ def convert(
     # z bounds
     z_min, z_max = mesh.bounds[:, 2]
 
-    # Heights relative to the first slicing plane
-    heights = np.arange(z_min + layer_height_mm, z_max, layer_height_mm)
+    # Heights relative to the first slicing plane. slices are done on the layer midpoint.
+    heights = np.arange(layer_height_mm/2,z_max - z_min,layer_height_mm)
 
     # All sections are returned as Path2D
     sections = mesh.section_multiplane(
@@ -56,8 +56,8 @@ def convert(
     for section in sections:
         if section is None:
             continue
-        # Path2D already has the polygon hierarchy worked out
-        polys = section.polygons_full()
+        # convert to polygon
+        polys = section.polygons_full
         # no polygons
         if not polys:
             raise ValueError("section could not be converted to polygons")

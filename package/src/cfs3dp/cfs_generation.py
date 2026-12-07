@@ -1,4 +1,4 @@
-from shapely import LineString, LinearRing, MultiPoint, MultiLineString, Polygon, Point, minimum_bounding_radius
+from shapely import LineString, LinearRing, MultiPoint, MultiLineString, Polygon, Point, minimum_bounding_radius, oriented_envelope
 
 
 def delete_small_polygons(p: Polygon, distance: float, small_polygons:list[Polygon | None], bad_points_ratio: float, verbose: bool, buffer_precision:int) -> bool:
@@ -6,13 +6,15 @@ def delete_small_polygons(p: Polygon, distance: float, small_polygons:list[Polyg
     Deletes polygon if deletion criteria are met:
         - Empty: delete if empty
         - Area: delete if area is 0
-        - Bounding radius: delete if minimum bounding radius is smaller than distance/2, meaning the polygon is smaller than the line distance.
-        - Bad points: A point is considered bad if not spaced at least distance apart from other geometry.
+        - Bounding radius: delete if minimum bounding radius is smaller than distance/2, meaning the polygon is smaller than the line distance
+        - Oriented envelope: delete if width or height of oriented enveloping rectangle is smaller than the line distance
+        - Bad points: A point is considered bad if not spaced at least distance apart from other geometry
     :param p: Polygon
     :param distance: Line Distance
-    :param bad_points_ratio: Maximum bad points ratio
+    :param small_polygons: List of deleted small polygons to be appended
+    :param bad_points_ratio: Maximum bad points ratio in %
     :param verbose: Enable verbose processing
-    :param buffer_precision: Quad_segs precision. Adjust exponent. Default: 2**3
+    :param buffer_precision: Quad_segs precision. Adjusts exponent. Default: 2**3
     :return: True if at least one deletion criteria is met, False otherwise.
     """
 
@@ -28,22 +30,30 @@ def delete_small_polygons(p: Polygon, distance: float, small_polygons:list[Polyg
     else:
         # bounding radius checking
         if minimum_bounding_radius(p) < distance / 2:
-            if verbose: print("[cfs_generation.delete_small_polygons]: Failed on bounding radius.")
+            if verbose: print("[cfs_generation.delete_small_polygons]: Failed on bounding radius: ", minimum_bounding_radius(p)," smaller than line width of",distance/2,".")
             delete = True
         else:
-            # bad points checking
-            bad_points = 0
-            for point in p.exterior.coords:
-                # count bad points of polygon. a point is considered bad, if its distance circle has more than two intersection points
-                if (
-                    type(Point(point).buffer(distance,quad_segs=2**buffer_precision).exterior.intersection(p.exterior)) is MultiPoint
-                    and len(Point(point).buffer(distance,quad_segs=2**buffer_precision).exterior.intersection(p.exterior).geoms) > 2
-                ):
-                    bad_points += 1
-            # delete polygon if more than 50% of its points are bad
-            if (bad_points / len(p.exterior.coords) * 100) > bad_points_ratio:
-                if verbose: print("[cfs_generation.delete_small_polygons]: Failed on bad points check.")
+            # oriented envelope checking
+            e = p.oriented_envelope
+            height = Point(e.exterior.coords[1]).distance(Point(e.exterior.coords[2]))
+            width = Point(e.exterior.coords[0]).distance(Point(e.exterior.coords[1]))
+            if width<distance or height<distance:
+                if verbose: print("[cfs_generation.delete_small_polygons]: Failed on bounding box: Box with height",height, "and width",width,"smaller than line width of", distance, ".")
                 delete = True
+            else:
+                # bad points checking
+                bad_points = 0
+                for point in p.exterior.coords:
+                    # count bad points of polygon. a point is considered bad, if its distance circle has more than two intersection points. since oriented envelope checking came before this, edge-cases for small polygons cant happen here.
+                    if (
+                        type(Point(point).buffer(distance,quad_segs=2**buffer_precision).exterior.intersection(p.exterior)) is MultiPoint
+                        and len(Point(point).buffer(distance,quad_segs=2**buffer_precision).exterior.intersection(p.exterior).geoms) > 2
+                    ):
+                        bad_points += 1
+                # delete polygon if more than bad_points_ratio of its points are bad
+                if (bad_points / len(p.exterior.coords) * 100) > bad_points_ratio:
+                    if verbose: print("[cfs_generation.delete_small_polygons]: Failed on bad points check.")
+                    delete = True
     if delete:
         if verbose: print("[cfs_generation.delete_small_polygons]: removed small polygon with ", len(p.exterior.coords), " points.")
         # add polygon to list before deletion
