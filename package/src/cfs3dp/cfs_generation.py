@@ -1,5 +1,5 @@
-from shapely import LineString, LinearRing, MultiPoint, MultiLineString, Polygon, Point, minimum_bounding_radius, oriented_envelope
-
+from shapely import LineString, LinearRing, MultiPoint, MultiLineString, Polygon, Point, minimum_bounding_radius, oriented_envelope, split, plotting, orient_polygons, remove_repeated_points
+import matplotlib.pyplot as plt
 
 def delete_small_polygons(p: Polygon, distance: float, small_polygons:list[Polygon | None], bad_points_ratio: float, verbose: bool, buffer_precision:int) -> bool:
     """
@@ -61,6 +61,90 @@ def delete_small_polygons(p: Polygon, distance: float, small_polygons:list[Polyg
         return True
     return False
 
+def rotate(line: LineString | LinearRing, p:Point) -> LineString | LinearRing:
+    """
+    Rotates a LineString or LinearRing so its first point is closes to the reference point. A possible intended opening between LineString start and end gets closed when rotated, a new point may also be inserted for both LineStrings and LinearRings.
+    :param line: Line to be rotated
+    :param p: Reference point
+    :return: Rotated line
+    """
+    #ensure clockwise orientation
+    if LinearRing(line).is_ccw:
+        line = line.reverse()
+    #preserve geometry type
+    is_ring = True if line.geom_type == "LinearRing" else False
+    #split linestring at closest point on line to reference point
+    closest_point = line.interpolate(line.project(p))
+    seg1, seg2 = [list(elem.coords) for elem in split(LineString(line),closest_point).geoms]
+    #reassemble new line
+    new_line = LinearRing(seg2+seg1) if is_ring else LineString(seg2+seg1)
+    #remove any duplicate points
+    return remove_repeated_points(new_line)
+
+def find_start_point(line: LineString | LinearRing, candidate_index) -> list[Point, float,bool]:
+    """
+    Finds nth-best connection start-point. Candidates are ranked by the length of their adjacent lines. Each point has two adjacent lines and as such is ranked two times. Line_direction specifies, which line to use.
+    :param line: Line-geometry to be evalulated
+    :param candidate_index: Which point to pick
+    :return: [Point, adjacent_line_length, line_direction]
+    """
+    # Ensure clockwise orientation
+    if LinearRing(line).is_ccw:
+        line = line.reverse()
+    # Create list of [point,length,direction:forwards?], so that each point is listed 2 times with its forward and backward adjacent line length.
+    # LinearRing conversion ensures no valid points get discarded.
+    points = [Point(p) for p in LinearRing(line).coords[:-1]]
+    candidates = []
+    for index, point in enumerate(points):
+        length = points[index-1].distance(point)
+        candidates.append([points[index-1], length, True])
+        candidates.append([point, length, False])
+    #sort by longest line descending
+    candidates.sort(key=lambda x: x[1],reverse=True)
+    #pick candidate at index
+    return candidates[candidate_index]
+
+def find_offset_point(line: LineString | LinearRing, origin_point:Point, distance:float, direction:bool, reference_point:Point | None, buffer_precision:int) -> Point:
+    """
+    Finds point on line offset by distance from origin point. Offset direction is either picked manually or infered from given reference point.
+    :param line: Line to be searched
+    :param origin_point: Origin point for offset
+    :param distance: Offset distance
+    :param direction: Offset direction. Forward if True, else False
+    :param reference_point: Point in desired direction from origin point
+    :param buffer_precision: Quad_segs precision. Adjust exponent. Default: 2**3
+    :return:
+    """
+    #ensure clockwise orientation, convert to linearring to prevent multilinestring formation when intersecting around linestring start/end
+    line = LinearRing(line)
+    if line.is_ccw:
+        line = line.reverse()
+    #find correct line for offset point
+    line_candidates = line.intersection(origin_point.buffer(distance,quad_segs=2**buffer_precision))
+    chosen_line = None
+    if line_candidates.geom_type == "MultiLineString":
+        for cand in line_candidates.geoms:
+            if cand.inersects(origin_point):
+                #correct line found
+                chosen_line = cand
+    else:
+        chosen_line = line_candidates
+    if not chosen_line:
+        raise RuntimeError("[cfs_generation.find_offset_point]: No valid candidate line found for line:\n",list(line.coords),"\nwith origin point ",origin_point,", direction ",direction," and reference point ",reference_point)
+    candidate_points = chosen_line.coords
+    offset_point = None
+    # pick correct candidate point.
+    if reference_point:
+        #if given a reference point, the point closer to the reference point is picked.
+        offset_point = Point(candidate_points[0]) if Point(candidate_points[0]).distance(reference_point) < Point(candidate_points[-1]).distance(reference_point) else Point(candidate_points[-1])
+    else:
+        #pick point by direction. since clockwise orientation is ensured, the point further along the line is the latter.
+        offset_point = Point(candidate_points[-1]) if direction else Point(candidate_points[0])
+    if not offset_point:
+        raise RuntimeError("[cfs_generation.find_offset_point]: No valid offset point found from candidates ",candidate_points," for line:\n",list(line.coords),"\nwith origin point ",origin_point,", direction ",direction," and reference point ",reference_point)
+    return offset_point
+
+#TODO: this doenst to the initial distance/2 clip we need for 3d printed layers! we need to do this in whatever function calls it.
 def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:float, verbose:bool, buffer_precision:int) -> tuple[list[LinearRing | list[LinearRing]] | list, list[Polygon]] | list :
     """
     Generates iso-contours from input-polygon using buffer-clipping.
@@ -76,6 +160,9 @@ def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:floa
     # recursion anchor
     if polygon.is_empty:
         return []
+    # orient all polygon exteriors to be clockwise and all interiors to be counterclockwise
+    if polygon.exterior.is_ccw:
+        polygon = orient_polygons(polygon,exterior_cw=True)
     # clip polygon exterior and check deletion criteria before further processing
     clipped = polygon.exterior.buffer(distance,cap_style='flat',join_style='mitre',quad_segs=2**buffer_precision)
     if delete_small_polygons(clipped, distance, small_polygons, bad_points_ratio, verbose, buffer_precision):
@@ -123,3 +210,41 @@ def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:floa
         return []
     # return generated contours and discarded polygons
     return iso_contours, small_polygons
+
+#TODO: how do we handle sub-regions? do we do an orchestration function?
+def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, distance:float,start_point:Point | None, verbose:bool, buffer_precision:int) -> LineString:
+    #Ensure clockwise orientation, convert all linearrings to linestrings
+    for index, elem in enumerate(iso_contours):
+        if LinearRing(elem).is_ccw:
+            iso_contours[index] = LineString(elem.reverse())
+        else:
+            iso_contours[index] = LineString(elem)
+
+
+    candidate_index = 0
+    while candidate_index < len(iso_contours):
+        spiral = []
+        #pick outermost start point at best possible line
+        previous_end_point, line_length, direction = find_start_point(iso_contours[0],candidate_index)
+        print(direction)
+        for iso_contour in iso_contours:
+            #find B(I(p))
+            end_point = find_offset_point(iso_contour,iso_contour.interpolate(iso_contour.project(previous_end_point)),distance,direction,None,buffer_precision)
+            #cut contour open
+            iso_contour, rest = split(iso_contour,end_point).geoms
+            plotting.plot_line(iso_contour,color="green")
+            plotting.plot_line(rest,color="red")
+            plotting.plot_points(end_point,color="blue")
+            plotting.plot_line(Point(iso_contour.coords[0]),color="purple")
+            plt.show()
+            previous_end_point = end_point
+            #add new line to spiral
+            spiral.extend(iso_contour.coords)
+        #spiral has been generated
+        plotting.plot_line(spiral)
+        plt.show()
+        raise Exception
+    candidate_index+=1
+
+    raise Exception #all candidates have been tried
+    return 0
