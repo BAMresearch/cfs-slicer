@@ -55,9 +55,15 @@ def test_find_offset_point():
     assert find_offset_point(line, origin_point, 1, True, ref1, 3).equals_exact(r1, 0.001)
     assert find_offset_point(line, origin_point, 1, True, ref2, 3).equals_exact(r2, 0.001)
 
+def test_deadzone_check():
+    #test deadzone_check with various lines
+    p = Point(10,10).buffer(10)
+    p = p.difference(Point(10,13).buffer(3))
+
 if __name__ == "__main__":
     test_delete_small_polygons()
     test_generate_iso_contours()
     test_rotate()
     test_find_start_point()
     test_find_offset_point()
+    test_deadzone_check()

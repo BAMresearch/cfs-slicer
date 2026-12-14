@@ -144,6 +144,22 @@ def find_offset_point(line: LineString | LinearRing, origin_point:Point, distanc
         raise RuntimeError("[cfs_generation.find_offset_point]: No valid offset point found from candidates ",candidate_points," for line:\n",list(line.coords),"\nwith origin point ",origin_point,", direction ",direction," and reference point ",reference_point)
     return offset_point
 
+def deadzone_check(line: LineString | LinearRing, polygon:Polygon, verbose:bool) -> bool:
+    """
+    Checks if line intersects any polygon interior.
+    :param line: Line to be checked
+    :param polygon: Polygon to be checked against
+    :param verbose: Enable verbose processing
+    :return: True if check passed, False otherwise.
+    """
+    deadzones = polygon.interiors
+    for elem in deadzones:
+        if elem.intersects(line):
+            if verbose: print("[cfs_generation.deadzone_check]: Contour intersects deadzone!]")
+            return False
+    return True
+
+
 #TODO: this doenst to the initial distance/2 clip we need for 3d printed layers! we need to do this in whatever function calls it.
 def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:float, verbose:bool, buffer_precision:int) -> tuple[list[LinearRing | list[LinearRing]] | list, list[Polygon]] | list :
     """
@@ -212,39 +228,68 @@ def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:floa
     return iso_contours, small_polygons
 
 #TODO: how do we handle sub-regions? do we do an orchestration function?
-def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, distance:float,start_point:Point | None, verbose:bool, buffer_precision:int) -> LineString:
+def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, distance:float,start:tuple[Point,bool] | None, origin_polygon:Polygon,verbose:bool, buffer_precision:int) -> LineString:
+    visualize = True
     #Ensure clockwise orientation, convert all linearrings to linestrings
     for index, elem in enumerate(iso_contours):
         if LinearRing(elem).is_ccw:
             iso_contours[index] = LineString(elem.reverse())
         else:
             iso_contours[index] = LineString(elem)
-
-
+    #generate spiral from start point candidate list until valid one has been found
     candidate_index = 0
     while candidate_index < len(iso_contours):
         spiral = []
-        #pick outermost start point at best possible line
-        previous_end_point, line_length, direction = find_start_point(iso_contours[0],candidate_index)
-        print(direction)
+        if not start:
+            #pick outermost start point at best possible line if no start is provided
+            previous_end_point, line_length, direction = find_start_point(iso_contours[0],candidate_index)
+        else:
+            #use provided start
+            previous_end_point = start[0]
+            direction = start[1]
+        #offset point a distance opposite do given direction so outermost endpoint lands on start point
+        previous_end_point = find_offset_point(iso_contours[0],previous_end_point,distance,not direction,None,3)
+        iso_contour_lengths = 0
         for iso_contour in iso_contours:
+            iso_contour_lengths += iso_contour.length
+            #project previous endpoint onto current contour, making it I(p)
+            previous_end_point = iso_contour.interpolate(iso_contour.project(previous_end_point))
             #find B(I(p))
-            end_point = find_offset_point(iso_contour,iso_contour.interpolate(iso_contour.project(previous_end_point)),distance,direction,None,buffer_precision)
-            #cut contour open
-            iso_contour, rest = split(iso_contour,end_point).geoms
-            plotting.plot_line(iso_contour,color="green")
-            plotting.plot_line(rest,color="red")
-            plotting.plot_points(end_point,color="blue")
-            plotting.plot_line(Point(iso_contour.coords[0]),color="purple")
-            plt.show()
+            end_point = find_offset_point(iso_contour,previous_end_point,distance,direction,None,buffer_precision)
+            #rotate contour for splitting
+            iso_contour = rotate(iso_contour,end_point)
+            if visualize:
+                plotting.plot_line(iso_contour)
+                plotting.plot_polygon(Point(iso_contour.coords[0]).buffer(distance*0.1))
+                plotting.plot_line(previous_end_point,color="purple")
+                plotting.plot_line(end_point,color="red")
+                plt.show()
+            #split contour and append spiral based on direction
+            if direction:
+                iso_contour, rest = split(iso_contour, previous_end_point).geoms
+                spiral.extend(iso_contour.reverse().coords)
+            else:
+                rest, iso_contour = split(iso_contour, previous_end_point).geoms
+                spiral.extend(iso_contour.coords)
+            #current B(I(p)) is going to be p for next contour
             previous_end_point = end_point
-            #add new line to spiral
-            spiral.extend(iso_contour.coords)
+            if visualize:
+                plotting.plot_line(iso_contour,color="green")
+                plotting.plot_line(rest,color="red")
+                plotting.plot_points(end_point,color="blue")
+                plotting.plot_line(Point(iso_contour.coords[0]),color="purple")
+                plt.show()
         #spiral has been generated
-        plotting.plot_line(spiral)
-        plt.show()
-        raise Exception
-    candidate_index+=1
-
-    raise Exception #all candidates have been tried
-    return 0
+        if visualize:
+            plotting.plot_line(LineString(spiral))
+            plt.show()
+        #since the new connection lines between contours are distance long, these two lengths shoudl only differ by about 1*distance, which is the open part of the innermost contour.
+        if iso_contour_lengths-LineString(spiral).length < distance*1.1:
+            #check if spiral intersects deadzone, this is important especially for link lines.
+            if deadzone_check(LineString(spiral),origin_polygon,verbose):
+                #return if valid spiral has been generated
+                return LineString(spiral)
+        #try next start point otherwise
+        candidate_index+=1
+    #all candidates produced invalid spirals
+    raise RuntimeError("[cfs_generation.generate_spiral]: Could not generate spiral.")
