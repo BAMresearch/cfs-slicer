@@ -1,4 +1,4 @@
-from shapely import LineString, LinearRing, MultiPoint, MultiLineString, Polygon, Point, minimum_bounding_radius, oriented_envelope, split, plotting, orient_polygons, remove_repeated_points
+from shapely import LineString, LinearRing, MultiPoint, MultiLineString, Polygon, Point, minimum_bounding_radius, dwithin,oriented_envelope, split, plotting, orient_polygons, remove_repeated_points, shortest_line, line_merge
 import matplotlib.pyplot as plt
 
 def delete_small_polygons(p: Polygon, distance: float, small_polygons:list[Polygon | None], bad_points_ratio: float, verbose: bool, buffer_precision:int) -> bool:
@@ -46,7 +46,7 @@ def delete_small_polygons(p: Polygon, distance: float, small_polygons:list[Polyg
                 for point in p.exterior.coords:
                     # count bad points of polygon. a point is considered bad, if its distance circle has more than two intersection points. since oriented envelope checking came before this, edge-cases for small polygons cant happen here.
                     if (
-                        type(Point(point).buffer(distance,quad_segs=2**buffer_precision).exterior.intersection(p.exterior)) is MultiPoint
+                        Point(point).buffer(distance,quad_segs=2**buffer_precision).exterior.intersection(p.exterior).geom_type == "MultiPoint"
                         and len(Point(point).buffer(distance,quad_segs=2**buffer_precision).exterior.intersection(p.exterior).geoms) > 2
                     ):
                         bad_points += 1
@@ -81,7 +81,7 @@ def rotate(line: LineString | LinearRing, p:Point) -> LineString | LinearRing:
     #remove any duplicate points
     return remove_repeated_points(new_line)
 
-def find_start_point(line: LineString | LinearRing, candidate_index) -> list[Point, float,bool]:
+def find_start_point(line: LineString | LinearRing, candidate_index) -> tuple[Point, float,bool]:
     """
     Finds nth-best connection start-point. Candidates are ranked by the length of their adjacent lines. Each point has two adjacent lines and as such is ranked two times. Line_direction specifies, which line to use.
     :param line: Line-geometry to be evalulated
@@ -104,6 +104,25 @@ def find_start_point(line: LineString | LinearRing, candidate_index) -> list[Poi
     #pick candidate at index
     return candidates[candidate_index]
 
+def find_line(lines: MultiLineString | LineString, point:Point) -> LineString:
+    """
+    Finds line that point given point is on from given lines.
+    :param lines: Lines to be searched
+    :param point: Point on target line
+    :return: Correct line on success, None on failure.
+    """
+    #merge any overlapping lines to prevent multiple lines containing point
+    lines = line_merge(lines)
+    if lines.geom_type == "LineString":
+        return lines
+    else:
+        for line in lines.geoms:
+            # correct line found. use dwithin instead of intersects to eliminate float errors.
+            if dwithin(line,point,1e-6):
+                return line
+    #if not found, return empty LineString
+    return LineString()
+
 def find_offset_point(line: LineString | LinearRing, origin_point:Point, distance:float, direction:bool, reference_point:Point | None, buffer_precision:int) -> Point:
     """
     Finds point on line offset by distance from origin point. Offset direction is either picked manually or infered from given reference point.
@@ -120,16 +139,8 @@ def find_offset_point(line: LineString | LinearRing, origin_point:Point, distanc
     if line.is_ccw:
         line = line.reverse()
     #find correct line for offset point
-    line_candidates = line.intersection(origin_point.buffer(distance,quad_segs=2**buffer_precision))
-    chosen_line = None
-    if line_candidates.geom_type == "MultiLineString":
-        for cand in line_candidates.geoms:
-            if cand.inersects(origin_point):
-                #correct line found
-                chosen_line = cand
-    else:
-        chosen_line = line_candidates
-    if not chosen_line:
+    chosen_line = find_line(line.intersection(origin_point.buffer(distance,quad_segs=2**buffer_precision)), origin_point)
+    if chosen_line.is_empty:
         raise RuntimeError("[cfs_generation.find_offset_point]: No valid candidate line found for line:\n",list(line.coords),"\nwith origin point ",origin_point,", direction ",direction," and reference point ",reference_point)
     candidate_points = chosen_line.coords
     offset_point = None
@@ -159,6 +170,177 @@ def deadzone_check(line: LineString | LinearRing, polygon:Polygon, verbose:bool)
             return False
     return True
 
+#todo: implement link-alignment stuff. have all links aligned (stairs) or placed randomly, or avoid sharp corners etc etc
+def connect_lines(l1:LinearRing, l2:LinearRing, distance:float, origin_polygon:Polygon, verbose:bool, buffer_precision:int) -> LinearRing:
+    visualize = False
+
+    #ensure counterclockwise orientation
+    if l1.is_ccw:
+        l1 = l1.reverse()
+    if l2.is_ccw:
+        l2 = l2.reverse()
+    if visualize:
+        plotting.plot_line(l1)
+        plotting.plot_line(l2,color="purple")
+    # find candidate points for contour connection.
+    # list of type (Point, length of longer adjacent line). used for sorting.
+    connection_candidate_points = []
+    for index, elem in enumerate(l1.coords):
+        #candidate points need to be reasonably close to branch and not intersect deadzone.
+        if Point(elem).distance(l2) < 1.2*distance and deadzone_check(shortest_line(Point(elem), l2),origin_polygon,verbose):
+            #add candidate point to list
+            connection_candidate_points.append((Point(elem),round(max(Point(l1.coords[index-1]).distance(Point(elem)),Point(l1.coords[(index + 1)%len(l1.coords)]).distance(Point(elem))),4)))
+            if visualize: plotting.plot_points(connection_candidate_points[-1][0],color="green")
+        #check line midpoints for lines longer than distance
+        #TODO: we could do l1.segmentize(distance) to have a bunch more points for long lines. how would that impact performance? is that worth it? find edge-cases!
+        #TODO: first result: midpoints make for nice symmetry. if we do segmentize, we might want to order the candidate list from the center outwards.
+        if Point(l1.coords[index-1]).distance(Point(elem)) > distance:
+            midpoint = LineString([Point(l1.coords[index-1]),Point(elem)]).interpolate(0.5,normalized=True)
+            if midpoint.distance(l2) < 1.2 * distance and deadzone_check(shortest_line(midpoint, l2),origin_polygon, verbose):
+                connection_candidate_points.append((midpoint, round(max(Point(l1.coords[index - 1]).distance(midpoint),Point(l1.coords[(index + 1)%len(l1.coords)]).distance(midpoint)), 4)))
+                if visualize: plotting.plot_points(midpoint,color="green")
+    if verbose: print("[cfs_generation.connect_lines]: Candidate points: ",len(connection_candidate_points))
+    if visualize: plt.show()
+    #sort candidate points by closest to l2, then by longest adjacent line.
+    #TODO: do more with sorting. we could make two lists, one with points that have clearance around it to drive away from sharp corners, or give a reference point and go from there.
+    connection_candidate_points.sort(key=lambda x: (round(Point(x[0]).distance(l2),4),-x[1]))
+    #test each candidate point
+    c_num = 0
+    while(True):
+        if c_num>=len(connection_candidate_points):
+            raise RuntimeError("[cfs_generation.connect_lines]: All valid candidates tried, no valid connection point found.") #TODO: return [], discard l2. maybe add a parameter "discard"? discarding only useful in region assembly, not contour connection.
+        #connection line midpoints
+        l1_midpoint = Point(connection_candidate_points[c_num][0])
+        l2_midpoint = Point(shortest_line(l1_midpoint, l2).coords[-1])
+        #clip lines with distance circles, this yields link lines with connection points at its ends. since the total connection should be distance in diameter and we buffer to each side, distance/" is used.
+        l1_link_line = find_line(l1_midpoint.buffer(distance/2,quad_segs=2**buffer_precision).intersection(l1),l1_midpoint)
+        l2_link_line = find_line(l2_midpoint.buffer(distance/2, quad_segs=2**buffer_precision).intersection(l2),l2_midpoint)
+        if l1_link_line.is_empty or l2_link_line.is_empty:
+            c_num += 1
+            if verbose: print("[cfs_generation.connect_lines]: No link lines found. Retrying at candidate ", c_num," of ", len(connection_candidate_points), ".")
+            if visualize:
+                plotting.plot_line(l1)
+                plotting.plot_line(l2,color="purple")
+                plotting.plot_line(shortest_line(l1_midpoint, l2),color="yellow")
+                plt.show()
+            continue
+        #get connection points from lines
+        l1_start = Point(l1_link_line.coords[0])
+        l1_end = Point(l1_link_line.coords[-1])
+        #pick inverted points for l2 so start- and end-points can be connected together
+        l2_start = Point(l2_link_line.coords[0])
+        l2_end = Point(l2_link_line.coords[-1])
+        if visualize:
+            plotting.plot_line(l1)
+            plotting.plot_line(l2, color="purple")
+            plotting.plot_line(l1_link_line, color="orange")
+            plotting.plot_line(l2_link_line, color="orange")
+            plt.show()
+        #check if connection points are correctly spaced. leave a little tolerance for float errors.
+        if l1_start.distance(l1_end) < distance*0.99 or l2_start.distance(l2_end) < distance*0.99:
+            if verbose: print("[cfs_generation.connect_lines]: Connection points too close at ",l1_start.distance(l1_end)," and ",l2_start.distance(l2_end),"! Trying scaffold clipping.")
+            #clip lines again from scaffold line to find correctly spaced connection points
+            l1_scaffold = LineString([l1_start, l1_end])
+            l2_scaffold = LineString([l2_start, l2_end])
+            l1_link_line = find_line(l1_scaffold.interpolate(0.5, normalized=True).buffer(distance / 2).intersection(l1), l1_midpoint)
+            l2_link_line = find_line(l2_scaffold.interpolate(0.5,normalized=True).buffer(distance/2).intersection(l2),l2_midpoint)
+            if l1_link_line.is_empty or l2_link_line.is_empty:
+                c_num+=1
+                if verbose: print("[cfs_generation.connect_lines]: Scaffold clipping failed: couldnt find link line. Retrying at candidate ",c_num, " of ", len(connection_candidate_points), ".")
+                continue
+            l1_start = Point(l1_link_line.coords[0])
+            l1_end = Point(l1_link_line.coords[-1])
+            l1_midpoint = l1_link_line.interpolate(0.5, normalized=True)
+            l2_start = Point(l2_link_line.coords[0])
+            l2_end = Point(l2_link_line.coords[-1])
+            l2_midpoint = l2_link_line.interpolate(0.5, normalized=True)
+            if l1_start.distance(l1_end) < distance*0.99 or l2_start.distance(l2_end) < distance*0.99:
+                c_num+=1
+                if verbose: print("[cfs_generation.connect_lines]: Scaffold clipping failed: points too close. Retrying at candidate ", c_num," of ", len(connection_candidate_points), ".")
+                if visualize:
+                    plotting.plot_line(l1)
+                    plotting.plot_line(l2, color="purple")
+                    plotting.plot_line(l1_scaffold, color="red")
+                    plotting.plot_line(l2_scaffold, color="red")
+                    plotting.plot_line(l1_link_line, color="orange")
+                    plotting.plot_line(l2_link_line, color="orange")
+                    plt.show()
+                continue
+            else:
+                if verbose: print("[cfs_generation.connect_lines]: Scaffold clipping succeeded!")
+        # create connection lines. intersecting lines mean points need to be swapped.
+        if LineString([l1_start, l2_start]).intersects(LineString([l2_end, l1_end])):
+            if verbose: print("[cfs_generation.connect_lines]: Connection lines intersect. Swapping points.")
+            if visualize:
+                plotting.plot_line(l1)
+                plotting.plot_line(l2)
+                plotting.plot_line(LineString([l1_start, l2_start]),color="green")
+                plotting.plot_line(LineString([l2_end, l1_end]),color="red")
+                plt.show()
+            connection_1 = LineString([l1_start, l2_end])
+            connection_2 = LineString([l2_start, l1_end])
+            swapped = True
+        else:
+            connection_1 = LineString([l1_start, l2_start])
+            connection_2 = LineString([l2_end, l1_end])
+            swapped = False
+        #ensure connection lines are not much longer than distance
+        if connection_1.length>distance*1.2 or connection_2.length>distance*1.2:
+            c_num+=1
+            if verbose: print("[cfs_generation.connect_lines]: Connection lines too long at ",connection_1.length," and", connection_2.length,"! Retrying at candidate ", c_num," of ", len(connection_candidate_points), ".")
+            if visualize:
+                plotting.plot_line(l1)
+                plotting.plot_line(l2,color="purple")
+                plotting.plot_line(connection_1, color="green")
+                plotting.plot_line(connection_2, color="red")
+                plotting.plot_line(shortest_line(l1_midpoint, l2), color="yellow")
+                plt.show()
+            continue
+        # check deadzones of buffered connection lines. since the line gets buffered to both sides, dis/2 is used for a total width of dis.
+        if not deadzone_check(connection_1.buffer(distance/2).exterior,origin_polygon,verbose) and deadzone_check(connection_2.buffer(distance/2).exterior,origin_polygon,verbose):
+            c_num+=1
+            if verbose: print("[cfs_generation.connect_lines]:  Connection lines intersect deadzone! Retrying at candidate ", c_num," of ", len(connection_candidate_points), ".")
+            if visualize:
+                plotting.plot_line(l1)
+                plotting.plot_line(l2, color="purple")
+                for elem in origin_polygon.interiors:
+                    plotting.plot_polygon(Polygon(elem), color="red")
+                plotting.plot_line(connection_1, color="yellow")
+                plotting.plot_line(connection_2, color="yellow")
+                plotting.plot_line(connection_1.buffer(distance / 2).exterior, color="orange")
+                plotting.plot_line(connection_2.buffer(distance / 2).exterior, color="orange")
+                plt.show()
+            continue
+        else:
+            if verbose: print("[cfs_generation.connect_lines]: Valid connection found!\n")
+            if visualize:
+                plotting.plot_line(l1)
+                plotting.plot_line(l2, color="purple")
+                plotting.plot_line(shortest_line(l1_midpoint, l2), color="yellow")
+                plotting.plot_line(l1_midpoint.buffer(distance/2).exterior, color="yellow")
+                plotting.plot_line(l2_midpoint.buffer(distance/2).exterior, color="yellow")
+                plotting.plot_line(l1_link_line, color="orange")
+                plotting.plot_line(l2_link_line, color="orange")
+                plotting.plot_line(connection_1, color="green")
+                plotting.plot_line(connection_2, color="green")
+                plt.show()
+            break
+    #rotate lines to connection start points
+    l1 = rotate(l1,l1_start)
+    l2 = rotate(l2,l2_start)
+    #split lines for connecting
+    rest, l1 = split(LineString(l1),l1_end).geoms
+    rest, l2 = split(LineString(l2),l2_end).geoms
+    #connect lines.
+    if swapped:
+        connected_lines = LinearRing(list(l1.coords)+list(l2.coords))
+    else:
+        # l2 needs to be reversed for correct connection.
+        connected_lines = LinearRing(list(l1.coords)+list(l2.reverse().coords))
+    if visualize:
+        plotting.plot_line(connected_lines)
+        plt.show()
+    return connected_lines
 
 #TODO: this doenst to the initial distance/2 clip we need for 3d printed layers! we need to do this in whatever function calls it.
 def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:float, verbose:bool, buffer_precision:int) -> tuple[list[LinearRing | list[LinearRing]] | list, list[Polygon]] | list :
@@ -228,8 +410,8 @@ def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:floa
     return iso_contours, small_polygons
 
 #TODO: how do we handle sub-regions? do we do an orchestration function?
-def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, distance:float,start:tuple[Point,bool] | None, origin_polygon:Polygon,verbose:bool, buffer_precision:int) -> LineString:
-    visualize = True
+def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, distance:float,start:tuple[Point,bool] | None, origin_polygon:Polygon,verbose:bool ,buffer_precision:int) -> LineString:
+    visualize = False
     #Ensure clockwise orientation, convert all linearrings to linestrings
     for index, elem in enumerate(iso_contours):
         if LinearRing(elem).is_ccw:
@@ -260,7 +442,7 @@ def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, dis
             iso_contour = rotate(iso_contour,end_point)
             if visualize:
                 plotting.plot_line(iso_contour)
-                plotting.plot_polygon(Point(iso_contour.coords[0]).buffer(distance*0.1))
+                plotting.plot_polygon(Point(iso_contour.coords[0]).buffer(distance*0.1,quad_segs=2**buffer_precision))
                 plotting.plot_line(previous_end_point,color="purple")
                 plotting.plot_line(end_point,color="red")
                 plt.show()
@@ -290,6 +472,24 @@ def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, dis
                 #return if valid spiral has been generated
                 return LineString(spiral)
         #try next start point otherwise
+        print(candidate_index)
         candidate_index+=1
-    #all candidates produced invalid spirals
+    #all candidates produced invalid spirals. TODO: return [] so spiral gets discarded
     raise RuntimeError("[cfs_generation.generate_spiral]: Could not generate spiral.")
+
+#todo: make use of link alignment settings in connect_lines
+def generate_fermat_spiral_clean(iso_contours:list[LinearRing | list[LinearRing]] | list, distance:float,start:tuple[Point,bool] | None, origin_polygon:Polygon,verbose:bool ,buffer_precision:int) -> LinearRing:
+    ##### clean connection with deadzone, intersection and proper distance checking
+    prev = iso_contours[0]
+    iso_contours_length = prev.length
+    for elem in iso_contours[1:]:
+        prev = connect_lines(prev, elem, distance, origin_polygon, verbose, buffer_precision)
+        iso_contours_length += elem.length
+    print(iso_contours_length)
+    print(prev.length)
+    print(prev.length-iso_contours_length)
+    return prev
+
+def generate_fermat_spiral():
+    #TODO: method described in the paper
+    pass
