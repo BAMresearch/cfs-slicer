@@ -343,6 +343,7 @@ def connect_lines(l1:LinearRing, l2:LinearRing, distance:float, origin_polygon:P
     return connected_lines
 
 #TODO: this doenst to the initial distance/2 clip we need for 3d printed layers! we need to do this in whatever function calls it.
+#TODO: do we need the clockwise checking?
 def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:float, verbose:bool, buffer_precision:int) -> tuple[list[LinearRing | list[LinearRing]] | list, list[Polygon]] | list :
     """
     Generates iso-contours from input-polygon using buffer-clipping.
@@ -410,6 +411,8 @@ def generate_iso_contours(polygon:Polygon, distance:float, bad_points_ratio:floa
     return iso_contours, small_polygons
 
 #TODO: how do we handle sub-regions? do we do an orchestration function?
+#TODO: reminder: since we assemble from outer to inner, we always know that direction=True points inwards, no matter if its clockwise or not.
+#TODO: we could do fermat-spiral generation right here as well, would be easier to archieve double stairs if we knew the link points back from spiral generation
 def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, distance:float,start:tuple[Point,bool] | None, origin_polygon:Polygon,verbose:bool ,buffer_precision:int) -> LineString:
     visualize = False
     #Ensure clockwise orientation, convert all linearrings to linestrings
@@ -426,11 +429,9 @@ def generate_spiral(iso_contours:list[LinearRing | list[LinearRing]] | list, dis
             #pick outermost start point at best possible line if no start is provided
             previous_end_point, line_length, direction = find_start_point(iso_contours[0],candidate_index)
         else:
-            #use provided start
-            previous_end_point = start[0]
+            #use provided start. project onto contour to support startpoints not exactly placed on contour.
+            previous_end_point = iso_contours[0].interpolate(iso_contours[0].project(start[0]))
             direction = start[1]
-        #offset point a distance opposite do given direction so outermost endpoint lands on start point
-        previous_end_point = find_offset_point(iso_contours[0],previous_end_point,distance,not direction,None,3)
         iso_contour_lengths = 0
         for iso_contour in iso_contours:
             iso_contour_lengths += iso_contour.length
@@ -490,6 +491,10 @@ def generate_fermat_spiral_clean(iso_contours:list[LinearRing | list[LinearRing]
     print(prev.length-iso_contours_length)
     return prev
 
-def generate_fermat_spiral():
-    #TODO: method described in the paper
+def generate_fermat_spiral(spiral:LineString, distance:float, p_out:Point, origin_polygon:Polygon, verbose:bool, buffer_precision:int) -> LineString:
+    visualize = False
+
+
+
+
     pass

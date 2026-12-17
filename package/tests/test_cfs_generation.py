@@ -21,10 +21,12 @@ def test_delete_small_polygons():
     assert not delete_small_polygons(p6,distance,small_polygons,bad_points_ratio,False,3)
 
 def test_generate_iso_contours():
-    #test iso-contour generation with a simple rectangle
-    p = Polygon([(0,0),(5,0),(5,5),(0,5),(0,0)])
-    res = [LinearRing([(1.0, 1.0), (1.0, 4.0), (4.0, 4.0), (4.0, 1.0), (1.0, 1.0)]),LinearRing([(2.0, 2.0), (2.0, 3.0), (3.0, 3.0), (3.0, 2.0), (2.0, 2.0)])]
-    assert generate_iso_contours(p,1,99,False,3)[0] == res
+    #test iso-contour generation an easy and a hard polygon
+    easy = Point(10, 10).buffer(10)  # Simple circle
+    hard = Polygon([(-3, 0), (-3, 10), (3, 7), (7, 7), (13, 10), (13, 0), (7, 3), (3, 3),(-3, 0)])  # bowtie-like shape with long narrow segment
+    assert len(generate_iso_contours(easy, 1, 99, False, 3)) == len(generate_iso_contours(easy, 1, 0, False, 3))  # there should be no bad points at all
+    assert len(generate_iso_contours(hard, 0.45, 99, False, 3)) == 6  # no bad point filtering should be done
+    assert len(generate_iso_contours(hard, 0.45, 40, False,3)) == 3  # the 4th and following contours have a narrow segment <0.45 and should be removed
 
 def test_rotate():
     #test line rotation and geometry preservation with linestring and linearring
